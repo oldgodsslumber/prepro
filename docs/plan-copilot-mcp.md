@@ -181,8 +181,8 @@ Each prepro token gets an `as` name: the prepro person it acts for (you).
   can't be ruled out completely while pages save the whole state; the full fix would be
   per-project writes in prepro, which is a much bigger change.
 - **Read cost:** each read pulls about 650 KB from the database. A 10-second cache per
-  server instance keeps that small. The no-cost Spark tier allows 10 GB of downloads a
-  month, so this has a lot of headroom.
+  server instance keeps that small. The Realtime Database's free allowance is 10 GB of
+  downloads a month, about 15,000 uncached reads, so this has a lot of headroom.
 - **Copilot Studio work-data access:** still unchecked. It only matters for "bring in
   context" (phase 2 checks it).
 - **The shared server:** Storyboarder's tools stay pinned by the snapshot test.
