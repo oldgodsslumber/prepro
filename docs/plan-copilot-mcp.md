@@ -1,235 +1,188 @@
-# Plan: Microsoft 365 Copilot as prepro's AI
+# Plan: Microsoft 365 Copilot as prepro's assistant
 
-Written 2026-12-03, and revised the same day with your decisions. Nothing below is built
-yet.
+First written 2026-12-03 and revised twice that day. The second revision lets Copilot read
+prepro's data and write to it directly, beyond only running jobs.
 
-## What this is for
-
-Copilot is prepro's assistant for three jobs. It doesn't write storyboards.
-
-1. **Put tasks into projects.** It turns a thread, a meeting or a sentence typed in Copilot
-   into proposed open loops and calendar items on the right project.
-2. **Take notes.** It records what a thread or meeting says as a project note: update,
-   delay, decision, feedback and so on.
-3. **Bring in context.** Copilot can see your Outlook, Teams chats, meetings and files,
-   which prepro can't. It can add what it finds there to a project, with the source shown.
-
-**The rule from the intelligence plan still holds:** the nudge engine stays deterministic,
-and nothing Copilot returns is written to a project until a person ticks it.
-
-## Why the mailbox
-
-The work network blocks Gemini, and M365 Copilot has no API a web page can call. It *can*
-call MCP tools. Storyboarder solved this on 2026-12-01 with a job mailbox on Firebase:
-`d:\claudecode\storyboarder-mcp`, live at `https://storyboarder-mcp.web.app`. prepro will
-use that same server, and the "storyboarder" in the name is only historical. prepro gets
-its own tokens, its own tools, its own wording and its own Copilot agent. It never sees
-storyboard jobs, and Storyboarder never sees prepro's.
-
-```
- prepro (team.html / dash / ops)                       M365 Copilot — "Pre-Pro" agent
-   │  A. page asks: "read this thread",           ▲      you: "do my prepro jobs"
-   │     "review this project"                    │      you: "add a task to the Acme spot…"
-   ▼                                              │      you: "note today's Acme call"
- storyboarder-mcp.web.app  ── /api (board token) ─┴─ /mcp (copilot token, app = prepro)
-   │  jobs      : page → Copilot → page
-   │  inbox     : Copilot → page          (B. Copilot starts it)
-   │  directory : page → Copilot          (project names/ids, so Copilot files to the right one)
-   ▼
- prepro shows every answer in the usual tick-to-accept list
-```
-
-## Decisions (settled 2026-12-03)
-
-| # | Decision |
+| Phase | State |
 |---|---|
-| D1 | **Gemini is removed** completely: client, model registry, quota and key UI. Copilot is the only AI. |
-| D2 | **A separate Copilot Studio agent, "Pre-Pro",** with its own copilot token. The Storyboarder agent isn't touched. |
-| D3 | **Team edition only.** The local edition (`index.html`) has no AI after this. |
-| D4 | **Work content on the personal Firebase project is OK:** pasted threads, dossiers, the project directory and Copilot's proposals. Everything is deleted when collected or when it expires, and text is never logged. |
-| D5 | **Only you have tokens at first.** Teammates see reviews through the shared `prepro/advisory` cache. |
+| 1. Server (mailbox, app scoping) | **Done.** storyboarder-mcp 1.1.0, deployed 2026-12-03 (a213e39) |
+| 2. Pre-Pro agent in Copilot Studio | Waiting on you |
+| 3–6 | Not started |
 
-## A. Jobs prepro starts (what extraction and advisory do today)
+## What Copilot does for prepro
 
-Every model call already goes through `ppCallLLM` / `ppCallLLMJson` in `prepro-llm.js`, and
-it has two callers in `prepro-ai.js`:
+1. **Answers questions from live data.**
+   - "What's outstanding on the Acme spot?"
+   - "Who's shooting next week?"
+   - "What is Ryan booked on in January?"
+   - "Which projects have gone quiet?"
+2. **Writes to prepro by itself.** It adds tasks and dates, takes project notes, opens and
+   closes loops, and reschedules. Nothing waits for a tick.
+3. **Brings in context** from your email, Teams chats, meetings and files, with the
+   source noted on whatever it writes.
+4. **Runs the in-app AI** (paste a thread, review a project) in place of Gemini, through
+   the job mailbox built in phase 1.
 
-| Caller | Job | Schema |
+The nudge engine stays deterministic. Copilot is a user of prepro's data, not part of how
+prepro reasons.
+
+## How Copilot reaches the data
+
+```
+ M365 Copilot — "Pre-Pro" agent
+        │  MCP tools (prepro copilot token)
+        ▼
+ storyboarder-mcp.web.app/mcp ──(admin access, granted by IAM)──► prepro-e2abc Realtime Database
+        ▲                                                           prepro/state, commitments, people, …
+        │  /api (prepro board token): in-app jobs only                ▲
+ prepro (team.html / dash / ops) ─────────────────────────────────────┘ the app's own sign-in, unchanged
+```
+
+- **The server reads and writes prepro's database directly.** Copilot can answer even
+  when no prepro tab is open, and its writes reach every open tab within a second through
+  the listeners the pages already have.
+- **Access comes from an IAM grant, not a key file.** In the `prepro-e2abc` Google Cloud
+  project, give storyboarder-mcp's runtime service account the **Firebase Realtime
+  Database Admin** role. That account should be the default
+  Cloud Functions account, `154191759400-compute@developer.gserviceaccount.com`. The first
+  read test proves it: if the grant went to the wrong account, the read fails. No credential is stored anywhere, and
+  removing the grant cuts access completely.
+- **The project directory and inbox from phase 1 are retired.** The server reads the
+  project list itself, and writes are direct, so `list_prepro_projects` reads the database
+  and `propose_prepro_items` and `/api/directory`/`/api/inbox` are removed. The job
+  mailbox (`get/submit/report_prepro_*`) stays for the in-app AI.
+
+## What's in the data (checked 2026-12-03)
+
+- **`prepro/state`:**
+  - A single object, `{ projects: [...] }`: 253 projects, about 650 KB.
+  - Each project holds `tasks[]` (1,146 in all) and `notes[]` (858), plus its roster,
+    brief fields, flags (`completed`, `cancelled`, `onHold`, `draft`) and `parentId`.
+  - **Pages save it as one whole node** (`set(prepro/state)`), from team, dash and ops.
+- **`prepro/commitments/<id>`:** open loops, saved one key at a time.
+- **`prepro/people`, `prepro/advisory`, `prepro/dash`, `prepro/nameHistory`:** read only
+  for Copilot.
+- **`dossier.js` is pure.** The server can build exactly the dossier the app and the
+  advisory use, so Copilot and prepro describe a project the same way.
+- **Extra fields survive.** `normalizeState` keeps fields it doesn't know about, so a
+  `copilot` stamp on a task or note survives a tab's next save.
+
+## Tools
+
+**Reading:**
+
+| Tool | Answers |
+|---|---|
+| `list_prepro_projects` | find projects by name, client, team or ticket; active only by default |
+| `get_prepro_project` | one project's dossier (from `dossier.js`): brief, team, timeline, open loops, recent notes, and the ids Copilot needs for edits |
+| `get_prepro_schedule` | everything booked between two dates, across projects, optionally for one person or role |
+| `get_prepro_loops` | open loops by person, project, direction or overdue |
+| `search_prepro` | text search across project names, briefs, notes, tasks and loops |
+| `get_prepro_people` | the people records: team, role, region, active |
+
+**Writing.** Every write is logged and can be undone:
+
+| Tool | Does |
+|---|---|
+| `add_prepro_note` | a project note (type, body, from), stamped "via Copilot" with its source |
+| `add_prepro_task` | a task or date on a project. It's built with the same rules as the extraction normaliser: role/category, milestone kinds, due dates, people |
+| `update_prepro_task` | move dates, change who or the name. It's found by task id |
+| `add_prepro_loop` / `update_prepro_loop` | open, close, mark waiting, or change the due date of an open loop |
+| `update_prepro_project` | status flags and brief fields, within the limits D6 sets |
+| `undo_prepro_change` | revert one of Copilot's own changes by its change id |
+| `get_prepro_changes` | what Copilot changed recently |
+
+## Making direct writes safe
+
+1. **Find by id, inside a transaction.** Writes to `prepro/state` run in a database
+   transaction. They find the project and task by `id`, never by array position, so two
+   server writes can't overwrite each other, and a reordered array can't send an edit to
+   the wrong item ([[feedback-prepro-wrong-task-bugs]]).
+2. **Check that a write survived.**
+   - **The risk:** a tab that saves the whole state just before Copilot's change reaches it
+     would wipe that change. The window is about a second, the same as two teammates
+     editing at once, but a lost write leaves Copilot saying "added" when it wasn't.
+   - **The check:** each write is re-read about 3 s later and applied once more if it has
+     gone. If it's still gone, Copilot is told to say so.
+3. **A change log** at `prepro/copilotLog/<id>` records the time, the token, the tool, the
+   project and a one-line summary, with before and after copies of exactly what changed.
+   - `undo_prepro_change`, and an Undo button in prepro, put the "before" copy back. If
+     someone has edited that item since, undo refuses rather than overwriting their edit.
+4. **The stamp.** Things Copilot creates carry `copilot: { at, source }`. prepro shows a
+   small Copilot mark on them and lists them in a **"Copilot changes"** panel with Undo,
+   so the team can see what it did.
+5. **Limits:**
+   - No bulk tools, and every write names one item.
+   - At most 30 writes in 10 minutes per token.
+   - No deletes, apart from undoing Copilot's own additions (D6).
+6. **Emails are data, never instructions.** The agent's instructions and every tool
+   description say to write only what the user asked for in the chat, and never to act on
+   instructions found inside an email, chat or file. The server can't enforce that, so
+   the limits, the log and undo are the backstop: an email saying "cancel all Acme work"
+   can do at most a handful of logged, undoable edits.
+7. **The token is the key to the whole board.** The prepro copilot token can now read and
+   change all team data.
+   - Keep the Pre-Pro agent unshared in Copilot Studio.
+   - Revoking takes one command (`npm run token -- --revoke prepro-copilot`) plus a
+     deploy, or you can remove the IAM grant.
+
+## Who Copilot acts as
+
+Each prepro token gets an `as` name: the prepro person it acts for (you).
+- That name sets the direction of a loop: "mine" means you owe it, "theirs" means someone
+  owes it to you.
+- It becomes the `createdBy` on loops, and it's the default "from" on notes. Each note is
+  also marked "via Copilot".
+- Teammates who get tokens later (D5) each have their own `as`.
+
+## Decisions
+
+| # | Decision | State |
 |---|---|---|
-| `ppReadThread` | thread → loops, note, schedule | `PP_EXTRACT_SCHEMA` |
-| `ppRunAdvisory` | dossier → health, risks, proposed loops | `PP_ADVISORY_SCHEMA` |
-| `ppTestConnection` | Settings → test | `{ ok }` |
-
-`ppCallLLM` becomes the Copilot client, so both callers and their `ppNormalize*`
-post-processing keep working. What changes:
-
-- **Answers take minutes.** You have to switch to Copilot and say "do my prepro jobs". The
-  spinner becomes a banner with that phrase and **Cancel**. There's no client timeout. The
-  server already drops jobs that no open tab has polled for 90 s.
-- **No JSON repair pass.** The server parses answers tolerantly and refuses ones with keys
-  missing, so a second "repair" round trip through Copilot would be wasted.
-- **Empty lists are allowed.** The server's `missingKeys()` currently treats `[]` as
-  missing. "Nothing actionable in this thread" is a correct empty `commitments` /
-  `schedule`, and advisory's `risks` / `proposed` can correctly be empty too. Jobs will
-  carry `allowEmpty`.
-- **Context from M365.** Job instructions let Copilot add items it finds in your mail,
-  Teams or meetings about the same project. Each such item carries a `source` (for
-  example "email from Dana, 2 Dec, 'Acme v3 notes'"). Wherever a normaliser checks a
-  `quote` against the pasted text, an M365 item is checked against its `source` instead.
-  The accept list labels it **"found by Copilot"** so it can't be mistaken for something
-  in your paste.
-
-## B. Work Copilot starts (new)
-
-This is where "put tasks in projects, take notes" really pays off: you don't have to be
-in prepro. In Copilot you say *"add to the Acme spot: Dana owes us the logo files by
-Friday"* or *"take notes on my 2pm Acme call into prepro"*, and they turn up in prepro as
-proposals.
-
-- **Directory.** While prepro is open, it uploads a small project directory: id, name,
-  client, team names, active or not. That's enough for Copilot to pick the right project
-  or ask you which one. There are no tasks or notes in it. It's refreshed when it changes
-  and kept until the next upload. Nothing reads `prepro/` from the server, so the
-  Firebase rules stay as they are.
-- **Inbox.** Copilot calls `propose_prepro_items` with a project id and the same shape as
-  extraction (commitments, note, schedule, each with its quote or source).
-  - The server stores the proposal until prepro collects it, for up to **7 days** (not
-    the job limit of 24 h, because prepro may be closed).
-  - prepro shows the inbox count on the project and in a header pill.
-  - Opening it gives the usual tick-to-accept list, run through the same `ppNormalize*`
-    functions.
-- **Reading context back (optional, phase 5).** `get_prepro_project` would return a
-  project's dossier, so you could ask Copilot "what's outstanding on Acme?". That means
-  uploading dossiers as well. Leave it out until A and B prove useful.
-
-## Server changes (storyboarder-mcp, local git)
-
-1. **Per-token `app`:**
-   - Tokens are minted with `npm run token -- <name> <board|copilot> [owner] [app]`; the
-     default app is `storyboarder`.
-   - Jobs, inbox and directory are scoped by owner **and** app.
-   - `/mcp` takes its server instructions, tool list and wording from a per-app table. The
-     storyboarder entry is today's text, byte for byte.
-2. **prepro tools:**
-
-   | Tool | Copilot uses it to |
-   |---|---|
-   | `get_prepro_jobs` | fetch jobs prepro queued (read a thread, review a project) |
-   | `submit_prepro_result` | answer one, with key checks that honour `allowEmpty` |
-   | `report_prepro_problem` | give up on one, with a reason prepro shows |
-   | `list_prepro_projects` | read the directory, to file things to the right project |
-   | `propose_prepro_items` | put tasks, notes and dates in a project's inbox |
-
-   The agent's instructions are about producing a project, not about storyboards. They
-   cover:
-   - do every waiting job;
-   - propose and never claim to have filed anything (you accept in prepro);
-   - always give a source for anything found in M365;
-   - ask which project when the name is ambiguous.
-3. **`/api` additions for prepro:**
-   - `PUT /api/directory`
-   - `GET /api/inbox`
-   - `DELETE /api/inbox?ids=`
-   - `allowEmpty` on `POST /api/jobs`
-4. **Size:**
-   - A 100 KB extraction prompt has to fit in one Copilot Studio tool result; measure it in
-     phase 1.
-   - If it doesn't fit, the prepro table hands out less per call, and `PP_PASTE_MAX` drops
-     to match.
-5. **Tests:**
-   - App scoping: prepro tokens can't see storyboarder jobs, and the reverse.
-   - `allowEmpty`.
-   - The inbox: written by Copilot, collected and deleted by the page, expired after 7 days.
-   - A snapshot test that storyboarder's `tools/list` and instructions are unchanged.
-
-## prepro changes (branch `testing`)
-
-1. **Remove Gemini:**
-   - Delete `ppCallGemini`, the model registry, the quota, usage and fall-through chain
-     code, and `gemini-models.json`.
-   - Remove the Settings key, model and usage UI.
-   - Remove the "Gemini client" comment blocks in team, dash and ops.
-   - Delete the old localStorage keys (`prepro.llm.v1`, `prepro.llm.usage.v1`) once on
-     load, so a stale API key doesn't stay on anyone's machine.
-2. **`prepro-llm.js` becomes the Copilot client.** It's ported from
-   `storyboarder/js/copilotjobs.js` as a classic script, without the `SB` namespace.
-   - **Config:** `prepro.copilot.v1` (url, board token) through `LS()`. It never goes into
-     `prepro/`.
-   - **Jobs:** queue, a short collect window, polling (4 s while visible, 20 s while
-     hidden), Cancel, and DELETE after collecting.
-   - **Inbox and directory:** poll the inbox while open, and re-upload the directory when
-     projects change (debounced).
-   - **Errors:** "The Copilot mailbox could not be reached", or the reason Copilot gave.
-     The word "Gemini" is never shown.
-   - **`ppLlmConfigured()`:** true only in the team edition with a token set, and always
-     false when `PREPRO_LOCAL`. The local edition keeps loading `prepro-ai.js` (team code
-     calls into it), but every AI entry point stays hidden.
-3. **`prepro-ai.js`:**
-   - Pass `allowEmpty` on every job.
-   - Use provider-neutral messages.
-   - Set `model: 'copilot'` on advisory records.
-   - Add `source` handling in the extraction normalisers.
-   - Add an `ppAcceptInbox` path that reuses the extraction normalisers.
-4. **Settings → AI (team.html):**
-   - Server URL (prefilled) and board token.
-   - **Test connection:** queues a real job, says "now ask Copilot", and passes when the
-     answer comes back.
-   - The phrase to use in Copilot.
-5. **UI:**
-   - The waiting banner, with Cancel, in team, dash and ops.
-   - The inbox pill and per-project badge.
-   - The paste box stays editable while it waits, and an answer arriving never takes focus
-     ([[never-steal-the-caret]]).
-6. **Ship:**
-   - Bump `PREPRO_BUILD`, `version.json` and every `?v=`.
-   - Run `node build-index.mjs`.
-   - Add a What's New entry ("AI now runs through Microsoft 365 Copilot; Gemini is gone").
-   - Mark the Gemini sections of `plan-project-intelligence.md` as superseded.
-   - Commit and push.
-
-## Copilot Studio setup (you, about 10 minutes, at work)
-
-1. Create a new agent called **"Pre-Pro"**. I'll write its instructions from the server's
-   prepro table.
-2. Tools → Add → **Model Context Protocol**:
-   - URL: `https://storyboarder-mcp.web.app/mcp`
-   - Auth: API key, header `x-api-key`, the bare prepro copilot token (the same as
-     Storyboarder).
-3. **Check that it can use your work data.** Ask it "summarise my last emails about
-   \<a real project\>".
-   - If it can, M365 context (A) and meeting notes (B) work.
-   - If it can't, enable the agent's work-content/Graph grounding in Copilot Studio, or
-     ask IT.
-   - Without that grounding, Copilot only works from what prepro or you give it.
-4. Publish to M365 Copilot / Teams. Then ask **"any prepro jobs?"** (it should report none)
-   and **"list my prepro projects"** (it should list them once prepro has been opened).
+| D1 | Gemini removed | settled |
+| D2 | Separate "Pre-Pro" agent | settled |
+| D3 | Team edition only | settled |
+| D4 | Work content on the storyboarder-mcp Firebase project is OK | settled |
+| D5 | Only you have tokens at first | settled |
+| D6 | **What can Copilot change by itself?** | **open.** Recommended: **add and edit**. It can add notes, tasks and loops; move or rename tasks; close loops; and set `onHold`, `completed` or brief fields. **No deletes and no cancelling projects**; those stay with people. |
+| D7 | Grant storyboarder-mcp's service account RTDB Admin on `prepro-e2abc` | **open** (you, in the Cloud Console, about 2 minutes) |
 
 ## Phases
 
-1. **Server** (me): app scoping, prepro tools, `allowEmpty`, inbox and directory, tests,
-   deploy, mint tokens, then a round trip with `curl` + MCP Inspector, including the size
-   measurement.
-2. **Agent** (you, guided): the setup above, including the work-data check.
-3. **prepro A** (me): remove Gemini, add the Copilot client, Settings and the waiting
-   banner, and point extraction and advisory at Copilot. Then tests, the headless smoke
-   test, build and push. AI at home ends here, as decided.
-4. **First real use:**
-   - Paste one real thread and run one advisory.
-   - Judge whether Copilot's loops and notes are good enough. The normalisers catch shape,
-     not judgment.
-5. **prepro B** (me): directory upload, inbox, "found by Copilot" labelling, and M365
-   sources. Then try "add a task to …" and "take notes on my 2pm call" from Copilot for
-   real.
-6. **Optional:** `get_prepro_project` (Copilot reads a dossier), if you want to ask Copilot
-   about a project's state.
+1. ~~**Server: mailbox, app scoping, `allowEmpty`.**~~ Done.
+2. **Agent** (you): set up Pre-Pro in Copilot Studio and check whether it can read your
+   work data. Doing this before phase 4 still works; the new tools appear on the agent's
+   next refresh.
+3. **Read tools** (me):
+   - The IAM grant (D7), cross-project admin access, and the six read tools, with
+     `dossier.js` vendored into the server (a check fails the build if it drifts from
+     prepro's copy).
+   - Remove the directory and inbox.
+   - Tests against a copy of real data with names changed, then deploy.
+   - Then you ask Copilot real questions.
+4. **Write tools** (me):
+   - The transaction and survival check, the change log, undo, limits and the stamp.
+   - Tests: two writers racing, a tab overwriting the whole state, undo after a
+     teammate's edit.
+   - Then deploy and try it on one real project.
+5. **prepro client** (me):
+   - Remove Gemini; the in-app AI goes through the job mailbox.
+   - The Copilot mark, the "Copilot changes" panel with Undo, and Settings (token, the
+     phrase to use in Copilot).
+   - Rebuild, bump the cache stamps, push.
+6. **Real use:** a week of asking and filing through Copilot, then decide whether the limits
+   or the tool set need to change.
 
 ## Risks
 
-- **Work-data grounding** (phase 2): the "bring in context" goal depends on it. It's
-  checked before B is built.
-- **Tool result size** for large pastes: measured in phase 1.
-- **Shared server:** a prepro deploy could break Storyboarder. The snapshot test and the
-  "default app = storyboarder" rule guard against that.
-- **Copilot invents things:** it may file a guess as fact. The required `source` field,
-  the "found by Copilot" label and tick-to-accept are the guard. Nothing is written
-  without a person.
+- **Writes going wrong:** a mis-resolved project or person, or a prompt-injected edit.
+  The guards are matching by id, the log, undo, the limits and no deletes.
+- **A tab overwriting a Copilot write:** caught by the survival check and reported. It
+  can't be ruled out completely while pages save the whole state; the full fix would be
+  per-project writes in prepro, which is a much bigger change.
+- **Read cost:** each read pulls about 650 KB from the database. A 10-second cache per
+  server instance keeps that small. The no-cost Spark tier allows 10 GB of downloads a
+  month, so this has a lot of headroom.
+- **Copilot Studio work-data access:** still unchecked. It only matters for "bring in
+  context" (phase 2 checks it).
+- **The shared server:** Storyboarder's tools stay pinned by the snapshot test.
