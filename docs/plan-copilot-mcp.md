@@ -8,7 +8,9 @@ storing each project separately, before Copilot is allowed to write.
 |---|---|
 | 1. Server (mailbox, app scoping) | **Done.** storyboarder-mcp 1.1.0, deployed 2026-12-03 (a213e39) |
 | 2. Pre-Pro agent in Copilot Studio | Waiting on you |
-| 3–7 | Not started |
+| 3. Read tools | Not started (waiting on D6, D7) |
+| 4. Store each project separately | **Done.** Switched live 2026-12-03 (b40859b, build 20261203a) |
+| 5–7 | Not started |
 
 ## What Copilot does for prepro
 
@@ -130,6 +132,25 @@ prepro reasons.
      deploy, or you can remove the IAM grant.
 
 ## Phase 4: store each project separately
+
+> **Done 2026-12-03** (b40859b, build 20261203a). Nobody was using prepro that day, so the
+> 4a warning build and the announced evening were skipped and the switch went straight
+> through:
+> - Backup of all of `prepro` saved locally (`d:\claudecode\prepro-backups\prepro-switch-backup.json`, not in git).
+> - `scripts/migrate-projects.mjs` built `prepro/projects`; the read-back verified 253
+>   projects, 1,146 tasks and 858 notes, identical contents and order.
+> - `prepro/meta/storage = "projects"`; rules deployed (`firebase.json` is now in the repo).
+> - Tested first against the database emulator seeded with a copy of the real data: 37
+>   checks (two tabs racing on different and on the same project, undo/redo isolation,
+>   add/duplicate/move/folder/delete each writing one project, rules, dash/ops/team rendering
+>   identical text to the old build, the Apps Script import), plus 10 for the local edition.
+> - **Still to do by hand:** paste the new `apps-script/ingest-tickets.gs` into the Apps
+>   Script project. The old copy uses the database secret, which skips the rules, so it would
+>   keep adding tickets to the read-only `prepro/state` where the app no longer looks.
+> - `prepro/state` stays as a backup for a few weeks, then gets deleted.
+>
+> The design below is kept as written.
+
 
 **Why.** Today every change saves the whole board: 253 projects, about 650 KB, in one
 `set(prepro/state)`. Whichever save lands last wins, across the *whole board*. When you
