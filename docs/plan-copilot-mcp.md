@@ -1,13 +1,14 @@
 # Plan: Microsoft 365 Copilot as prepro's assistant
 
-First written 2026-12-03 and revised twice that day. The second revision lets Copilot read
-prepro's data and write to it directly, beyond only running jobs.
+First written 2026-12-03 and revised three times that day. The second revision lets Copilot
+read prepro's data and write to it directly, beyond only running jobs. The third adds phase 4:
+storing each project separately, before Copilot is allowed to write.
 
 | Phase | State |
 |---|---|
 | 1. Server (mailbox, app scoping) | **Done.** storyboarder-mcp 1.1.0, deployed 2026-12-03 (a213e39) |
 | 2. Pre-Pro agent in Copilot Studio | Waiting on you |
-| 3–6 | Not started |
+| 3–7 | Not started |
 
 ## What Copilot does for prepro
 
@@ -58,7 +59,9 @@ prepro reasons.
   - A single object, `{ projects: [...] }`: 253 projects, about 650 KB.
   - Each project holds `tasks[]` (1,146 in all) and `notes[]` (858), plus its roster,
     brief fields, flags (`completed`, `cancelled`, `onHold`, `draft`) and `parentId`.
-  - **Pages save it as one whole node** (`set(prepro/state)`), from team, dash and ops.
+  - **Pages save it as one whole node** (`set(prepro/state)`), from team, dash and ops,
+    and the Pega ticket importer (`apps-script/ingest-tickets.gs`) replaces the whole
+    `projects` list in one write. Phase 4 ends this.
 - **`prepro/commitments/<id>`:** open loops, saved one key at a time.
 - **`prepro/people`, `prepro/advisory`, `prepro/dash`, `prepro/nameHistory`:** read only
   for Copilot.
@@ -94,16 +97,16 @@ prepro reasons.
 
 ## Making direct writes safe
 
-1. **Find by id, inside a transaction.** Writes to `prepro/state` run in a database
-   transaction. They find the project and task by `id`, never by array position, so two
-   server writes can't overwrite each other, and a reordered array can't send an edit to
-   the wrong item ([[feedback-prepro-wrong-task-bugs]]).
-2. **Check that a write survived.**
-   - **The risk:** a tab that saves the whole state just before Copilot's change reaches it
-     would wipe that change. The window is about a second, the same as two teammates
-     editing at once, but a lost write leaves Copilot saying "added" when it wasn't.
-   - **The check:** each write is re-read about 3 s later and applied once more if it has
-     gone. If it's still gone, Copilot is told to say so.
+1. **One project at a time, inside a transaction.** After phase 4, every write is a
+   database transaction on a single `prepro/projects/<id>`. It finds the task or note by
+   `id`, never by array position, so two writes can't overwrite each other, and a
+   reordered list can't send an edit to the wrong item
+   ([[feedback-prepro-wrong-task-bugs]]).
+2. **What's still at risk.** A tab only overwrites Copilot's change if someone is editing
+   *that same project* in the same second. That's the same chance as two teammates
+   colliding, and it loses one project's change, not the board. Copilot's reply says what
+   it wrote. The 3-second "did it survive" check that whole-state storage would have
+   needed isn't built.
 3. **A change log** at `prepro/copilotLog/<id>` records the time, the token, the tool, the
    project and a one-line summary, with before and after copies of exactly what changed.
    - `undo_prepro_change`, and an Undo button in prepro, put the "before" copy back. If
@@ -125,6 +128,100 @@ prepro reasons.
    - Keep the Pre-Pro agent unshared in Copilot Studio.
    - Revoking takes one command (`npm run token -- --revoke prepro-copilot`) plus a
      deploy, or you can remove the IAM grant.
+
+## Phase 4: store each project separately
+
+**Why.** Today every change saves the whole board: 253 projects, about 650 KB, in one
+`set(prepro/state)`. Whichever save lands last wins, across the *whole board*. When you
+edit one project and a teammate edits a different one at the same moment, one of the two
+changes can disappear.
+- It's the same root cause as the known "undo after a teammate's edit reverts it" bug.
+- It's why open loops were already moved out to `prepro/commitments`.
+- Every edit also uploads 650 KB, and that grows with every project.
+
+This is a problem for the team now, Copilot or not. It also has to be fixed before
+Copilot gets write access, so this phase runs before the write tools.
+
+**The new layout:**
+
+```
+prepro/projects/<projectId> = { ...the project exactly as today..., order: <number> }
+prepro/state                = left in place, read-only, as a backup (deleted after a few weeks)
+prepro/meta/storage         = "projects"
+```
+
+- Inside a project, `tasks[]` and `notes[]` stay as arrays. A change to a project saves
+  that project (a few KB). Two people only collide when they edit the *same* project in
+  the same moment.
+- **`order`** keeps today's sidebar order. Projects are inserted (`splice` when
+  duplicating) and added (`push`), so `order` is a fractional key: a new project gets the
+  midpoint between its neighbours, and inserting one writes one project, not everything
+  after it.
+- Project ids become database keys. The migration checks that none contain `. # $ [ ] /`,
+  and stops if one does.
+
+**One shared sync module, `projects-sync.js`** (a classic script loaded by team, dash and
+ops, the same way `people.js` is):
+- **Saving:**
+  - All 58 `saveState()` calls already go through one save function per page.
+  - That function now compares each project with the copy last synced, and sends only the
+    changed ones (plus `null` for deleted projects) in **one atomic multi-path `update()`**.
+  - The in-memory `state.projects` array, and all the code that reads it, stays exactly as
+    it is.
+- **Loading:**
+  - The pages listen on `prepro/projects`, build the array sorted by `order`, and run
+    `normalizeState`.
+  - A project that comes back equal to what was sent is our own write echoing back, and
+    is recognised as one *per project*. That fixes the echo-detection gap noted in
+    [[project-prepro-local-edition]].
+- **Undo:**
+  - Each undo entry records which project ids the action touched, and undo restores only
+    those.
+  - This fixes the bug where undo reverts a teammate's edit on another project, because
+    their project isn't in the undo entry.
+- **Local edition:** `local-fb.js` gains `update()` (multi-path) so `index.html` runs the
+  same code. Saving is still local-only.
+
+**Every writer moves together:**
+
+| Writer | Change |
+|---|---|
+| team / dash / ops `saveState` | through `projects-sync.js` |
+| `apps-script/ingest-tickets.gs` (Pega ticket import) | write one `prepro/projects/<id>` (PATCH) with `order` after the last, instead of replacing the whole list |
+| storyboarder-mcp read tools (phase 3) | read `prepro/projects` when `prepro/meta/storage` says so, `prepro/state` otherwise, so phase 3 works on either side of the switch |
+
+**The switch.** Real team data, with teammates' tabs open:
+
+1. **4a, the warning build (a few days ahead):**
+   - Tabs re-check `version.json` when they regain focus and every 15 minutes, and show
+     "prepro was updated — reload" in place of today's check, which only runs on page load.
+   - A failed save shows a red banner, not just a console error.
+   - After a few days, nearly every open tab is running this build.
+2. **Announce the switch time** to the team (an evening).
+3. **At the switch:**
+   - Back up `prepro` (`firebase database:get /prepro`, saved locally).
+   - A migration script copies `prepro/state` into `prepro/projects` with `order`, checks
+     that the two match (count and full contents), and sets `prepro/meta/storage`.
+   - Deploy the rules: `prepro/state` becomes **read-only**, so an old tab's whole-state
+     save is *refused*, never applied.
+   - Push the new build and the Apps Script change.
+4. **Tabs on 4a** see the reload prompt within 15 minutes. A tab from before 4a can't save
+   anything (rules) and shows stale data until it's reloaded. That's why 4a goes out first
+   and the switch is announced.
+5. **Rollback:** the old `prepro/state` is untouched. Reverting the build and the rules
+   puts everything back, apart from edits made after the switch. Those can be copied back
+   from `prepro/projects` with the same script run in reverse.
+
+**Tests:**
+- Two headless tabs editing *different* projects at the same moment: both edits survive.
+- The *same* project: the last write wins, and the other tab shows the result.
+- Undo doesn't touch a teammate's project.
+- Insert, duplicate, delete, and reorder or move a project into a folder (`parentId`).
+- The Ops Gantt and Dash read the same data as before. A before-and-after comparison of
+  rendered task lists, on a copy of real data, must show no difference.
+- The Apps Script import adds one project without touching the others.
+- `node build-index.mjs` builds, and the local edition passes the same tests through
+  `local-fb.js`.
 
 ## Who Copilot acts as
 
@@ -151,35 +248,48 @@ Each prepro token gets an `as` name: the prepro person it acts for (you).
 
 1. ~~**Server: mailbox, app scoping, `allowEmpty`.**~~ Done.
 2. **Agent** (you): set up Pre-Pro in Copilot Studio and check whether it can read your
-   work data. Doing this before phase 4 still works; the new tools appear on the agent's
+   work data. Doing this before later phases still works; new tools appear on the agent's
    next refresh.
 3. **Read tools** (me):
    - The IAM grant (D7), cross-project admin access, and the six read tools, with
      `dossier.js` vendored into the server (a check fails the build if it drifts from
      prepro's copy).
+   - They read either storage layout.
    - Remove the directory and inbox.
    - Tests against a copy of real data with names changed, then deploy.
    - Then you ask Copilot real questions.
-4. **Write tools** (me):
-   - The transaction and survival check, the change log, undo, limits and the stamp.
-   - Tests: two writers racing, a tab overwriting the whole state, undo after a
-     teammate's edit.
+4. **Store each project separately** (me, plus you for the switch time). This is the
+   section above:
+   - 4a: the warning build.
+   - Then `projects-sync.js`, the migration, the rules, the Apps Script change and the
+     tests.
+   - The switch, on an announced evening.
+5. **Write tools** (me):
+   - One-project transactions, the change log, undo, limits and the stamp.
+   - Tests: two writers racing, a tab editing the same project, undo after a teammate's
+     edit.
    - Then deploy and try it on one real project.
-5. **prepro client** (me):
+6. **prepro client** (me):
    - Remove Gemini; the in-app AI goes through the job mailbox.
    - The Copilot mark, the "Copilot changes" panel with Undo, and Settings (token, the
      phrase to use in Copilot).
    - Rebuild, bump the cache stamps, push.
-6. **Real use:** a week of asking and filing through Copilot, then decide whether the limits
+7. **Real use:** a week of asking and filing through Copilot, then decide whether the limits
    or the tool set need to change.
 
 ## Risks
 
 - **Writes going wrong:** a mis-resolved project or person, or a prompt-injected edit.
   The guards are matching by id, the log, undo, the limits and no deletes.
-- **A tab overwriting a Copilot write:** caught by the survival check and reported. It
-  can't be ruled out completely while pages save the whole state; the full fix would be
-  per-project writes in prepro, which is a much bigger change.
+- **The storage switch (phase 4):**
+  - It's a change to live team data.
+  - The guards are the backup, the comparison that has to match before anything switches,
+    the old block kept read-only as a fallback, the warning build ahead of time, and an
+    announced switch time.
+  - **The remaining exposure:** a tab from before 4a that's left open can't save, and
+    shows stale data until it's reloaded.
+- **A tab overwriting a Copilot write:** after phase 4, only when someone is editing the
+  same project at the same moment. That's the same as two teammates colliding today.
 - **Read cost:** each read pulls about 650 KB from the database. A 10-second cache per
   server instance keeps that small. The Realtime Database's free allowance is 10 GB of
   downloads a month, about 15,000 uncached reads, so this has a lot of headroom.
