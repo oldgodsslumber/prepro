@@ -10,7 +10,7 @@
      on each deploy. If the deployed build is newer than this cached page, reload
      once so users always get the latest without a manual hard refresh. -->
 <script>
-window.PREPRO_BUILD = '20261124j';
+window.PREPRO_BUILD = '20261203a';
 (function () {
   try {
     fetch('./version.json?t=' + Date.now(), { cache: 'no-store' })
@@ -26,32 +26,36 @@ window.PREPRO_BUILD = '20261124j';
 })();
 </script>
 
-<script type="module" src="./auth.js?v=20261124j"></script>
+<script type="module" src="./auth.js?v=20261203a"></script>
 <!-- Release notes: self-mounting "What's New" modal, opened by the
      prepro:auth-ready event from auth.js. Shared by all four pages. -->
-<script src="./whatsnew.js?v=20261124j"></script>
+<script src="./whatsnew.js?v=20261203a"></script>
+<!-- Per-project storage (prepro/projects/<id>): saves only the projects that
+     changed. Classic script; shared by team, dash and ops. -->
+<script src="./projects-sync.js?v=20261203a"></script>
 <!-- Shared people module — classic script so its globals exist before the app
      script below runs. Same file is loaded by team.html and ops.html. -->
-<script src="./people.js?v=20261124j"></script>
+<script src="./people.js?v=20261203a"></script>
 <!-- Shared commitments module (open loops / subtasks). Classic script, same
      contract as people.js: its globals must exist before the page script runs. -->
-<script src="./commitments.js?v=20261124j"></script>
+<script src="./commitments.js?v=20261203a"></script>
 <!-- Project dossier serializer — pure text rendering of a whole project.
      Classic script, loaded after commitments.js whose globals it reads. -->
-<script src="./dossier.js?v=20261124j"></script>
+<script src="./dossier.js?v=20261203a"></script>
 <!-- Gemini client. Optional: every person brings their own key and the app is
      fully usable without one. Classic script, loaded after dossier.js. -->
-<script src="./prepro-llm.js?v=20261124j"></script>
+<script src="./prepro-llm.js?v=20261203a"></script>
 <!-- Extraction + advisory. Both gated on ppLlmConfigured(); with no key the
      app behaves exactly as it did before this file existed. -->
-<script src="./prepro-ai.js?v=20261124j"></script>
+<script src="./prepro-ai.js?v=20261203a"></script>
 <script type="module">
 window._fbReady.then(({ db, ref, onValue }) => {
-  onValue(ref(db, 'prepro/state'), snapshot => {
-    const data = snapshot.val();
-    if (!data || !Array.isArray(data.projects)) return;
-    window._fbState = data;
-    if (window._dashReloadState) window._dashReloadState(data);
+  // Projects, one per key at prepro/projects (projects-sync.js). prepro/state,
+  // the old whole-board copy, is a read-only backup now and isn't read.
+  onValue(ref(db, 'prepro/projects'), snapshot => {
+    window._fbProjects = snapshot.val() || {};
+    window._fbProjectsLoaded = true;
+    if (window._dashReloadProjects) window._dashReloadProjects(window._fbProjects);
   }, err => console.error('dash firebase error:', err));
 
   onValue(ref(db, 'prepro/dash'), snapshot => {
@@ -89,8 +93,8 @@ window._fbReady.then(({ db, ref, onValue }) => {
     if (data) { window._fbPeopleEmails = data; if (window._dashReloadPeopleEmails) window._dashReloadPeopleEmails(data); }
   }, err => console.error('dash peopleEmails firebase error:', err));
 
-  // Open loops. Its own node rather than part of prepro/state, because state is
-  // written whole and commitments are ticked one at a time — see commitments.js.
+  // Open loops. Its own node, because commitments are ticked one at a time — see
+  // commitments.js.
   onValue(ref(db, 'prepro/commitments'), snapshot => {
     window._fbCommitments = snapshot.val() || {};
     if (window._dashReloadCommitments) window._dashReloadCommitments(window._fbCommitments);
@@ -1442,8 +1446,11 @@ function wireSettingsModal() {
   });
 }
 
-window._dashReloadState = function(data) {
-  if (data && Array.isArray(data.projects)) state = data;
+// Every snapshot re-renders, our own echoes included — some writers rely on
+// the echo to repaint, as they did when this listened on prepro/state.
+window._dashReloadProjects = function(node) {
+  const r = PPSync.receive(node, state.projects);
+  state.projects = r.projects;
   renderAll();
 };
 window._dashReloadDashData = function(data) {
@@ -1458,12 +1465,10 @@ window._dashReloadDashData = function(data) {
   renderAll();
 };
 
+// Writes only the projects that changed (projects-sync.js).
 function saveState() {
+  if (window._fb && window.PPSync) PPSync.save(state.projects);
   try { localStorage.setItem('prepro_data', JSON.stringify(state)); } catch(e) {}
-  if (window._fb) {
-    const { db, ref, set } = window._fb;
-    set(ref(db, 'prepro/state'), state).catch(e => console.error('dash firebase save error:', e));
-  }
 }
 function saveDashData() {
   try { localStorage.setItem('dash_data', JSON.stringify(dashData)); } catch(e) {}
@@ -1619,7 +1624,7 @@ function setStatus(person, projectId, val) {
 
 loadState();
 loadDashData();
-if (window._fbState) window._dashReloadState(window._fbState);
+if (window._fbProjectsLoaded) window._dashReloadProjects(window._fbProjects);
 if (window._fbDashData) window._dashReloadDashData(window._fbDashData);
 // The readyState guard matters: these are also called synchronously just below,
 // while this script is still parsing and the DOM the renderers need does not

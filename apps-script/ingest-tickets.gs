@@ -2,7 +2,8 @@
  * prepro ticket ingestion — Google Apps Script
  *
  * Reads new Pega ticket emails from a Gmail inbox, parses them, and
- * appends a new project entry to the prepro Firebase RTDB.
+ * adds each new ticket as its own project at prepro/projects/<id> in the
+ * prepro Firebase RTDB.
  *
  * Setup: see README.md in this folder. Required Script Properties:
  *   SENDER       — the From: address(es) to match (e.g. "tickets@example.com").
@@ -202,27 +203,32 @@ function normalizeDate(raw) {
   return y + '-' + mo.padStart(2, '0') + '-' + d.padStart(2, '0');
 }
 
-function _projectsUrl() {
-  return RTDB + '/prepro/state/projects.json?auth=' + encodeURIComponent(_auth());
+// Projects live one per key at prepro/projects/<id> (see projects-sync.js in
+// the app). A new ticket adds its own key; it never rewrites the others, so an
+// import can't undo an edit someone made to another project at the same moment.
+function _url(path) {
+  return RTDB + '/prepro/' + path + '.json?auth=' + encodeURIComponent(_auth());
 }
 
 function fetchProjects() {
-  const resp = UrlFetchApp.fetch(_projectsUrl(), { muteHttpExceptions: true });
+  const resp = UrlFetchApp.fetch(_url('projects'), { muteHttpExceptions: true });
   const code = resp.getResponseCode();
   if (code !== 200) throw new Error('fetchProjects HTTP ' + code + ': ' + resp.getContentText());
   const body = resp.getContentText();
   if (!body || body === 'null') return [];
   const data = JSON.parse(body);
-  return Array.isArray(data) ? data : Object.keys(data).map(k => data[k]);
+  return Object.keys(data).map(k => data[k]).filter(p => p && typeof p === 'object');
 }
 
 function appendProject(project) {
-  const current = fetchProjects() || [];
-  current.push(project);
-  const resp = UrlFetchApp.fetch(_projectsUrl(), {
+  // `order` places it last in the sidebar, as the old push() onto the list did.
+  let last = 0;
+  fetchProjects().forEach(p => { if (typeof p.order === 'number' && p.order > last) last = p.order; });
+  project.order = Math.floor(last) + 1;
+  const resp = UrlFetchApp.fetch(_url('projects/' + project.id), {
     method: 'put',
     contentType: 'application/json',
-    payload: JSON.stringify(current),
+    payload: JSON.stringify(project),
     muteHttpExceptions: true,
   });
   const code = resp.getResponseCode();

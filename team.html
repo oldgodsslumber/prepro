@@ -13,7 +13,7 @@
      on each deploy. If the deployed build is newer than this cached page, reload
      once so users always get the latest without a manual hard refresh. -->
 <script>
-window.PREPRO_BUILD = '20261124j';
+window.PREPRO_BUILD = '20261203a';
 (function () {
   try {
     fetch('./version.json?t=' + Date.now(), { cache: 'no-store' })
@@ -34,30 +34,33 @@ window.PREPRO_BUILD = '20261124j';
      @team markers are dropped from it, and each @local comment is unwrapped into
      it. Here in team.html the @local lines are inert comments. -->
 <!-- Firebase + auth gate -->
-<script type="module" src="./auth.js?v=20261124j"></script>
+<script type="module" src="./auth.js?v=20261203a"></script>
 <!-- Release notes: self-mounting "What's New" modal, opened by the
      prepro:auth-ready event from auth.js. Shared by all four pages. -->
-<script src="./whatsnew.js?v=20261124j"></script>
+<script src="./whatsnew.js?v=20261203a"></script>
 <!-- /@team -->
-<!-- @local <script src="./local-fb.js?v=20261124j"></script> -->
+<!-- @local <script src="./local-fb.js?v=20261203a"></script> -->
+<!-- Per-project storage (prepro/projects/<id>): saves only the projects that
+     changed. Classic script; shared by team, dash and ops. -->
+<script src="./projects-sync.js?v=20261203a"></script>
 <!-- Shared people module — classic script so its globals exist before the app
      script below runs. Same file is loaded by ops.html and dash.html. -->
-<script src="./people.js?v=20261124j"></script>
+<script src="./people.js?v=20261203a"></script>
 <!-- Shared commitments module (open loops / subtasks). Classic script, same
      contract as people.js: its globals must exist before the page script runs. -->
-<script src="./commitments.js?v=20261124j"></script>
+<script src="./commitments.js?v=20261203a"></script>
 <!-- Project dossier serializer — pure text rendering of a whole project.
      Classic script, loaded after commitments.js whose globals it reads. -->
-<script src="./dossier.js?v=20261124j"></script>
+<script src="./dossier.js?v=20261203a"></script>
 <!-- Gemini client. Optional: every person brings their own key and the app is
      fully usable without one. Classic script, loaded after dossier.js. -->
-<script src="./prepro-llm.js?v=20261124j"></script>
+<script src="./prepro-llm.js?v=20261203a"></script>
 <!-- Extraction + advisory. Both gated on ppLlmConfigured(); with no key the
      app behaves exactly as it did before this file existed. -->
-<script src="./prepro-ai.js?v=20261124j"></script>
+<script src="./prepro-ai.js?v=20261203a"></script>
 <!-- @team -->
 <!-- SheetJS (Excel import) — classic script, exposes global XLSX -->
-<script src="./xlsx.full.min.js?v=20261124j"></script>
+<script src="./xlsx.full.min.js?v=20261203a"></script>
 <!-- /@team -->
 <style>
 /* ── RESET ── */
@@ -3763,63 +3766,105 @@ function wireSettingsModal() {
 function loadState() { /* no-op — data arrives via onValue listener */ }
 
 // ── UNDO / REDO HISTORY ──
-// History tracks the `state` object (projects). Each local change (saveState) pushes the
-// prior committed state onto the undo stack; undo/redo swap snapshots without re-recording.
+// Each local change (saveState) records which projects it changed, with their
+// before and after copies. Undo/redo put back only those projects, so undoing
+// your edit can't revert a teammate's edit to some other project — the whole-
+// board snapshots this replaced could, because every snapshot held every
+// project as it was before their edit arrived.
 const UNDO_LIMIT = 60;
-let _undoStack = [];
+let _undoStack = [];          // entries: { before: {id: json|null}, after: {id: json|null} }
 let _redoStack = [];
-let _lastSnapshot = null;     // JSON of the last committed state (the undo baseline)
+let _histBase = null;         // Map id -> JSON of the last committed copy (the undo baseline)
 let _applyingHistory = false; // true while undo/redo is writing, so it isn't re-recorded
 
-function _stateSnapshot() { return JSON.stringify(state); }
+function _projectsMap() {
+  const m = new Map();
+  (state.projects || []).forEach(p => { if (p && p.id != null) m.set(p.id, JSON.stringify(p)); });
+  return m;
+}
 
-// Call when the committed baseline changes from outside (initial load / remote update).
-function resetHistoryBaseline() { _lastSnapshot = _stateSnapshot(); }
+// Call when the committed baseline changes from outside (initial load / remote
+// update): those changes aren't ours to undo.
+function resetHistoryBaseline() { _histBase = _projectsMap(); }
 
 function recordHistory() {
   if (_applyingHistory) return;
-  const cur = _stateSnapshot();
-  if (_lastSnapshot == null) { _lastSnapshot = cur; return; }
-  if (cur === _lastSnapshot) return; // nothing actually changed
-  _undoStack.push(_lastSnapshot);
+  const cur = _projectsMap();
+  if (_histBase == null) { _histBase = cur; return; }
+  const before = {}, after = {};
+  let any = false;
+  cur.forEach((json, id) => {
+    if (_histBase.get(id) !== json) { before[id] = _histBase.has(id) ? _histBase.get(id) : null; after[id] = json; any = true; }
+  });
+  _histBase.forEach((json, id) => {
+    if (!cur.has(id)) { before[id] = json; after[id] = null; any = true; }
+  });
+  _histBase = cur;
+  if (!any) return; // nothing actually changed
+  _undoStack.push({ before, after });
   if (_undoStack.length > UNDO_LIMIT) _undoStack.shift();
   _redoStack = [];
-  _lastSnapshot = cur;
   updateUndoRedoButtons();
 }
 
-// Firebase's set() REJECTS undefined anywhere in the payload, and it does so by
-// throwing synchronously — .catch() never sees it. One stray `undefined` on one
-// task therefore used to take down every save from then on, and because callers
-// run saveState() before renderCalendar(), the throw also skipped the repaint:
-// the change looked like it simply never happened. The JSON round-trip drops
-// undefined properties the same way it does for the undo snapshots, so no
-// individual writer has to remember the rule, and the try/catch keeps a bad
-// value from wedging the session.
+// Saves go through projects-sync.js, which writes only the projects that differ
+// from what the database holds. It also drops undefined (Firebase throws on it
+// synchronously, which once wedged every later save) and never throws itself.
 function _pushStateToFirebase() {
-  if (!window._fb) return;
-  const { db, ref, set } = window._fb;
-  try {
-    set(ref(db, 'prepro/state'), JSON.parse(JSON.stringify(state)))
-      .catch(err => console.error('saveState:', err));
-  } catch (err) {
-    console.error('saveState (not written):', err);
-  }
+  if (!window._fb || !window.PPSync) return;
+  PPSync.save(state.projects);
 }
 
 function saveState() {
+  // Order numbers first, so a new or moved project's number is part of the
+  // change history records (and undo puts it back in the same place).
+  if (window.PPSync) PPSync.assignOrder((state.projects || []).filter(p => p && typeof p === 'object'));
   recordHistory();
   _pushStateToFirebase();
 }
 
-function _applyHistorySnapshot(snap) {
+// A failed save (rules, network, offline queue rejected). Shown, not just logged.
+window.ppSaveFailed = function (err) {
+  setFbStatus(false);
+  if (window._ppSaveWarned) return;
+  window._ppSaveWarned = true;
+  alert('PRE-PRO could not save your last change.\n\nReload the page before making more changes.\n\n(' + (err && err.message || err) + ')');
+};
+
+// Put one side of a history entry back: only the projects it names. A project
+// someone else has changed since (it no longer matches the other side) is left
+// alone, so undo never overwrites a teammate's later edit. Returns the entry to
+// push on the opposite stack, describing what was actually swapped.
+function _applyHistoryEntry(entry, from, to) {
+  const cur = _projectsMap();
+  const back = { before: {}, after: {} };
+  const skipped = [];
+  Object.keys(entry[to]).forEach(id => {
+    const expect = entry[from][id];
+    const now = cur.has(id) ? cur.get(id) : null;
+    // Compared as Firebase stores them: a copy read back from the database
+    // has its keys in another order and its nulls dropped, but is the same.
+    const same = now === expect || (now != null && expect != null && window.PPSync &&
+      PPSync.canon(JSON.parse(now)) === PPSync.canon(JSON.parse(expect)));
+    if (!same) { skipped.push(id); return; }
+    const want = entry[to][id];
+    state.projects = state.projects.filter(p => !p || p.id !== id);
+    if (want != null) state.projects.push(JSON.parse(want));
+    back[from][id] = expect;
+    back[to][id] = want;
+  });
+  if (window.PPSync) PPSync.sortByOrder(state.projects);
+  if (skipped.length) console.warn('undo: left alone (changed since):', skipped);
+  return { back, skipped };
+}
+
+function _afterHistory() {
   _applyingHistory = true;
-  state = JSON.parse(snap);
-  _lastSnapshot = snap;
+  _histBase = _projectsMap();
   _pushStateToFirebase();
   _applyingHistory = false;
 
-  // Active project may have been created/removed in the swapped state.
+  // Active project may have been created/removed by the swap.
   if (activeProjectId && !getProject(activeProjectId)) {
     const roots = getRootProjects();
     activeProjectId = roots.length ? roots[0].id : null;
@@ -3835,14 +3880,16 @@ function _applyHistorySnapshot(snap) {
 
 function undo() {
   if (!_undoStack.length) return;
-  _redoStack.push(_stateSnapshot());
-  _applyHistorySnapshot(_undoStack.pop());
+  const { back } = _applyHistoryEntry(_undoStack.pop(), 'after', 'before');
+  if (Object.keys(back.after).length) _redoStack.push(back);
+  _afterHistory();
 }
 
 function redo() {
   if (!_redoStack.length) return;
-  _undoStack.push(_stateSnapshot());
-  _applyHistorySnapshot(_redoStack.pop());
+  const { back } = _applyHistoryEntry(_redoStack.pop(), 'before', 'after');
+  if (Object.keys(back.after).length) _undoStack.push(back);
+  _afterHistory();
 }
 
 function updateUndoRedoButtons() {
@@ -12308,25 +12355,39 @@ function cleanNameHistory(h) {
 }
 
 function applyRemoteState(snapshot) {
-  const data = snapshot.val();
-  if (!data) return false;
+  // An empty database (a new local edition) still has to reach PPSync.receive:
+  // saving is refused until the first load has been seen.
+  const data = snapshot.val() || {};
   let changed = false;
 
-  if (data.state) {
-    // Normalize before comparing: Firebase strips nulls/empty arrays, so a raw
-    // echo of our own write won't be byte-identical until normalized.
-    const incoming = normalizeState(data.state);
-    if (JSON.stringify(incoming) !== _stateSnapshot()) {
-      state = incoming;
-      // A change arrived from outside our own writes — rebase undo history on it.
+  // Projects live one per key at prepro/projects (projects-sync.js). The old
+  // whole-board prepro/state is kept read-only as a backup and never read,
+  // unless the database hasn't been moved over yet: then nothing is loaded
+  // and nothing can be saved (PPSync refuses before its first receive), so an
+  // old layout is never written over by this build.
+  const legacy = !(data.meta && data.meta.storage === 'projects') &&
+                 data.state && Array.isArray(data.state.projects) && data.state.projects.length;
+  if (legacy) {
+    if (!window._ppLegacyWarned) {
+      window._ppLegacyWarned = true;
+      console.error('prepro: projects are still in prepro/state — run the storage migration');
+      setTimeout(() => { setFbStatus(false); alert("PRE-PRO's data hasn't been moved to the new storage yet, so this page can't load or save projects. Nothing has been changed."); }, 0);
+    }
+  } else if (window.PPSync) {
+    const norm = p => normalizeState({ projects: [p] }).projects[0];
+    const r = PPSync.receive(data.projects, state.projects, norm);
+    if (r.changed) {
+      state.projects = r.projects;
+      // Changes from outside our own writes aren't ours to undo: rebase.
+      // Undo entries name their projects, so the stacks stay valid; undo skips
+      // any project changed since its entry was made.
       resetHistoryBaseline();
-      // Another tab wrote this (local edition). Every undo entry is a whole-state
-      // snapshot from before it, so undoing to one would erase that tab's work.
-      // Team can't yet tell a teammate's edit from its own echo here — Firebase
-      // strips nulls, so echoes don't compare equal — and keeps its stacks.
+      // Another tab of the local edition wrote this. Same rule as before.
       if (window._fb && window._fb.fromOtherTab) { _undoStack = []; _redoStack = []; }
       updateUndoRedoButtons();
       changed = true;
+    } else if (_histBase == null) {
+      resetHistoryBaseline();
     }
   }
 

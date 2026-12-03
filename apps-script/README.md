@@ -19,7 +19,9 @@ Watches a Gmail inbox for Pega ticket emails and creates a corresponding project
 ## How it works
 
 - Searches `from:$SENDER -label:prepro-imported` (max 25 threads per run).
-- For each match: parses subject + body, builds a project record, appends to `prepro/state/projects` via REST PUT, labels the thread.
+- For each match: parses subject + body, builds a project record, writes it to its own key `prepro/projects/<id>` (REST PUT) with an `order` one past the last project, so it appears at the bottom of the sidebar, and labels the thread. It never rewrites other projects.
+
+**Since December 2026** projects are stored one per key (`prepro/projects`), not as one list at `prepro/state/projects`. A copy of the script from before then writes to the old list, which the app no longer reads: paste the current `ingest-tickets.gs` into the Apps Script project.
 - Skips threads whose `V-NNNNNN` ticket ID already exists in any project's `ticketId`.
 - Logs to **Executions** in the Apps Script editor.
 

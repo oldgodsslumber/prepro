@@ -10,7 +10,7 @@
      on each deploy. If the deployed build is newer than this cached page, reload
      once so users always get the latest without a manual hard refresh. -->
 <script>
-window.PREPRO_BUILD = '20261124j';
+window.PREPRO_BUILD = '20261203a';
 (function () {
   try {
     fetch('./version.json?t=' + Date.now(), { cache: 'no-store' })
@@ -26,32 +26,36 @@ window.PREPRO_BUILD = '20261124j';
 })();
 </script>
 
-<script type="module" src="./auth.js?v=20261124j"></script>
+<script type="module" src="./auth.js?v=20261203a"></script>
 <!-- Release notes: self-mounting "What's New" modal, opened by the
      prepro:auth-ready event from auth.js. Shared by all four pages. -->
-<script src="./whatsnew.js?v=20261124j"></script>
+<script src="./whatsnew.js?v=20261203a"></script>
+<!-- Per-project storage (prepro/projects/<id>): saves only the projects that
+     changed. Classic script; shared by team, dash and ops. -->
+<script src="./projects-sync.js?v=20261203a"></script>
 <!-- Shared people module — classic script so its globals exist before the app
      script below runs. Same file is loaded by team.html and dash.html. -->
-<script src="./people.js?v=20261124j"></script>
+<script src="./people.js?v=20261203a"></script>
 <!-- Shared commitments module (open loops / subtasks). Classic script, same
      contract as people.js: its globals must exist before the page script runs. -->
-<script src="./commitments.js?v=20261124j"></script>
+<script src="./commitments.js?v=20261203a"></script>
 <!-- Project dossier serializer — pure text rendering of a whole project.
      Classic script, loaded after commitments.js whose globals it reads. -->
-<script src="./dossier.js?v=20261124j"></script>
+<script src="./dossier.js?v=20261203a"></script>
 <!-- Gemini client. Optional: every person brings their own key and the app is
      fully usable without one. Classic script, loaded after dossier.js. -->
-<script src="./prepro-llm.js?v=20261124j"></script>
+<script src="./prepro-llm.js?v=20261203a"></script>
 <!-- Extraction + advisory. Both gated on ppLlmConfigured(); with no key the
      app behaves exactly as it did before this file existed. -->
-<script src="./prepro-ai.js?v=20261124j"></script>
+<script src="./prepro-ai.js?v=20261203a"></script>
 <script type="module">
 window._fbReady.then(({ db, ref, onValue }) => {
-  onValue(ref(db, 'prepro/state'), snapshot => {
-    const data = snapshot.val();
-    if (!data || !Array.isArray(data.projects)) return;
-    window._fbState = data;
-    if (window._opsReloadState) window._opsReloadState(data);
+  // Projects, one per key at prepro/projects (projects-sync.js). prepro/state,
+  // the old whole-board copy, is a read-only backup now and isn't read.
+  onValue(ref(db, 'prepro/projects'), snapshot => {
+    window._fbProjects = snapshot.val() || {};
+    window._fbProjectsLoaded = true;
+    if (window._opsReloadProjects) window._opsReloadProjects(window._fbProjects);
   }, err => console.error('ops firebase error:', err));
 
   onValue(ref(db, 'prepro/nameHistory'), snapshot => {
@@ -76,8 +80,8 @@ window._fbReady.then(({ db, ref, onValue }) => {
     if (window._opsReloadPeople) window._opsReloadPeople(window._fbPeople);
   }, err => console.error('ops people firebase error:', err));
 
-  // Open loops. Its own node rather than part of prepro/state, because state is
-  // written whole and commitments are ticked one at a time — see commitments.js.
+  // Open loops. Its own node, because commitments are ticked one at a time — see
+  // commitments.js.
   onValue(ref(db, 'prepro/commitments'), snapshot => {
     window._fbCommitments = snapshot.val() || {};
     if (window._opsReloadCommitments) window._opsReloadCommitments(window._fbCommitments);
@@ -1035,29 +1039,25 @@ let tlDateMap  = new Map();       // date string → column index
 
 // ── LOAD DATA (Firebase) ──
 let state = { projects: [] };
-// Signature of the value we last wrote, so we can skip re-rendering our own
-// echo without swallowing genuine concurrent remote updates (a plain counter
-// desyncs on identical/no-op writes or when another user's change interleaves).
-let _lastWrittenSig = null;
+let _opsProjectsLoaded = false;
 
+// Writes only the projects that changed (projects-sync.js).
 function saveState() {
-  if (!window._fb) return;
-  const { db, ref, set } = window._fb;
-  _lastWrittenSig = JSON.stringify(state);
-  set(ref(db, 'prepro/state'), state).catch(err => console.error('saveState:', err));
+  if (!window._fb || !window.PPSync) return;
+  PPSync.save(state.projects);
 }
 
-function reloadState(newState) {
-  if (newState) {
-    const sig = JSON.stringify(newState);
-    if (sig === _lastWrittenSig) {
-      // Our own write echoing back — local state + view already reflect it.
-      state = newState;
-      _lastWrittenSig = null;
-      return;
-    }
-    state = newState;
-  }
+function reloadProjects(node) {
+  const r = PPSync.receive(node, state.projects);
+  state.projects = r.projects;
+  // Our own write echoing back — local state + view already reflect it.
+  if (_opsProjectsLoaded && !r.changed) return;
+  _opsProjectsLoaded = true;
+  reloadState();
+}
+
+// Repaint the current view (also the Refresh button).
+function reloadState() {
   renderFilterChips();
   if (viewMode === 'person') renderTimeline();
   else if (viewMode === 'headsup') renderHeadsUp();
@@ -1070,8 +1070,8 @@ function reloadState(newState) {
 let tlDragState  = null;  // { entry, bar, startX, origDate, origEndDate, origPersonRow }
 let tlResizeState = null; // { entry, bar, side, startX }
 
-window._opsReloadState = reloadState;
-if (window._fbState) reloadState(window._fbState);
+window._opsReloadProjects = reloadProjects;
+if (window._fbProjectsLoaded) reloadProjects(window._fbProjects);
 
 /* ── ROLE_CATS ────────────────────────────────────────────────────────────────
  * Identical to team.html's copy, deliberately. Its `label` is not display text:
@@ -6863,7 +6863,7 @@ function init() {
   });
 
   document.getElementById('refreshBtn').addEventListener('click', () => {
-    if (window._fbState) reloadState(window._fbState);
+    reloadState();
   });
 
   // ── Gantt legend / lens filter ──

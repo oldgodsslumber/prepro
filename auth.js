@@ -9,7 +9,7 @@ import {
   getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut
 } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
 import {
-  getDatabase, ref, set, get, onValue, remove
+  getDatabase, ref, set, get, onValue, remove, update
 } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
 
 const ADMIN_EMAIL = 'thatwalshguy@gmail.com';
@@ -182,17 +182,17 @@ onAuthStateChanged(auth, async user => {
 
 function grantAccess(user) {
   hideOverlay();
-  window._fb = { db, ref, set, get, onValue };
+  window._fb = { db, ref, set, get, onValue, update };
   window._fbAuth = { user, isAdmin, signOut: () => signOut(auth) };
   if (!resolved) {
     resolved = true;
     if (window._fbReadyResolve) {
-      window._fbReadyResolve({ db, ref, set, get, onValue, user, isAdmin });
+      window._fbReadyResolve({ db, ref, set, get, onValue, update, user, isAdmin });
       window._fbReadyResolve = null;
     }
   }
   window.dispatchEvent(new CustomEvent('prepro:auth-ready', {
-    detail: { db, ref, set, get, onValue, user, isAdmin }
+    detail: { db, ref, set, get, onValue, update, user, isAdmin }
   }));
   if (isAdmin) setupAdminUI();
 }

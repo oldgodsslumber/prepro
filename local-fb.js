@@ -5,7 +5,7 @@
  * thing team.html and the shared modules talk to — window._fb, normally filled
  * in by auth.js — for this localStorage-backed copy with the same contract:
  *
- *   window._fb = { db, ref, set, get, onValue }
+ *   window._fb = { db, ref, set, update, get, onValue }
  *
  * The whole `prepro` node lives as one JSON tree under LS_KEY. Semantics that
  * the pages rely on are mirrored on purpose, so index runs the code paths team
@@ -41,7 +41,7 @@ window.PREPRO_LOCAL = true;
   var unsaved = false;
   var warned = false;
   var fromOtherTab = false;
-  var tree = load();
+  var tree = toPerProject(load());
 
   function isTree(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
 
@@ -105,6 +105,41 @@ window.PREPRO_LOCAL = true;
     return t;
   }
 
+  // Projects moved from one array at prepro/state to one key each at
+  // prepro/projects (projects-sync.js). A browser holding the old layout is
+  // moved over in memory here; the first save writes the new tree, without
+  // the old copy, which would double what counts against the quota. Until
+  // then nothing on disk changes, so a reload before any save just moves it
+  // again.
+  function toPerProject(t) {
+    var pp = t && t.prepro;
+    if (!isTree(pp) || (isTree(pp.meta) && pp.meta.storage === 'projects')) return t;
+    var list = isTree(pp.state) && Array.isArray(pp.state.projects) ? pp.state.projects : [];
+    var out = isTree(pp.projects) ? pp.projects : {};
+    var n = 0, renamed = {};
+    list.forEach(function (p) {
+      if (!isTree(p)) return;
+      // A database key can't hold . # $ [ ] /, and two projects can't share
+      // one. Such a project (only an odd import could make one) gets a new id
+      // rather than being dropped; children follow it below.
+      if (typeof p.id !== 'string' || !p.id || /[.#$\[\]\/]/.test(p.id) || out[p.id]) {
+        var fresh = 'p' + Date.now().toString(36) + (++n).toString(36);
+        if (typeof p.id === 'string' && !out[p.id]) renamed[p.id] = fresh;
+        p.id = fresh;
+      }
+      p.order = ++n;
+      out[p.id] = p;
+    });
+    Object.keys(out).forEach(function (id) {
+      var p = out[id];
+      if (p.parentId != null && renamed[p.parentId]) p.parentId = renamed[p.parentId];
+    });
+    pp.projects = out;
+    pp.meta = Object.assign({}, isTree(pp.meta) ? pp.meta : {}, { storage: 'projects' });
+    delete pp.state;
+    return t;
+  }
+
   function parts(path) { return String(path || '').split('/').filter(Boolean); }
   function clone(v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); }
 
@@ -164,7 +199,23 @@ window.PREPRO_LOCAL = true;
   function ref(_db, path) { return { path: parts(path) }; }
 
   function set(r, value) {
-    tree = writePath(clone(tree), r.path, clone(value));
+    return commit(writePath(clone(tree), r.path, clone(value)), [r.path]);
+  }
+
+  // Multi-path write, like Firebase's update(): every key is a path under r,
+  // all applied together, then each overlapping listener fires once.
+  function update(r, values) {
+    var next = clone(tree), paths = [];
+    Object.keys(values || {}).forEach(function (k) {
+      var p = r.path.concat(parts(k));
+      next = writePath(next, p, clone(values[k]));
+      paths.push(p);
+    });
+    return commit(next, paths);
+  }
+
+  function commit(next, paths) {
+    tree = next;
     var err = null;
     try { localStorage.setItem(LS_KEY, JSON.stringify(tree)); }
     catch (e) { err = e; }
@@ -172,7 +223,9 @@ window.PREPRO_LOCAL = true;
     unsaved = !!err;
     if (err) reportFull(err);
     else if (was) { warned = false; showStatus(); }
-    listeners.slice().forEach(function (l) { if (overlaps(l.path, r.path)) fire(l); });
+    listeners.slice().forEach(function (l) {
+      if (paths.some(function (p) { return overlaps(l.path, p); })) fire(l);
+    });
     return err ? Promise.reject(err) : Promise.resolve();
   }
 
@@ -187,14 +240,16 @@ window.PREPRO_LOCAL = true;
 
   window.addEventListener('storage', function (e) {
     if (e.key !== LS_KEY || e.newValue == null) return;
-    try { var next = JSON.parse(e.newValue); if (!isTree(next)) return; tree = next; } catch (_) { return; }
+    // An old cached tab of this page still writes the old layout; take its
+    // change in the new one rather than refusing it.
+    try { var next = JSON.parse(e.newValue); if (!isTree(next)) return; tree = toPerProject(next); } catch (_) { return; }
     // Lets the page tell another tab's write from its own echo.
     fromOtherTab = true;
     try { listeners.slice().forEach(fire); } finally { fromOtherTab = false; }
   });
 
   var fb = {
-    db: db, ref: ref, set: set, get: get, onValue: onValue,
+    db: db, ref: ref, set: set, update: update, get: get, onValue: onValue,
     get unsaved() { return unsaved; },
     get fromOtherTab() { return fromOtherTab; }
   };
